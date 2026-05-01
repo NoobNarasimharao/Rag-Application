@@ -1,0 +1,632 @@
+═══════════════════════════════════════════════════════════════════════════════
+MASTER IMPLEMENTATION PROMPT
+Adaptive Behavioral Zone (ABZ) Combat AI System
+Unreal Engine 5 — C++ with Google Antigravity Plugin
+═══════════════════════════════════════════════════════════════════════════════
+
+You are implementing a complete combat AI research system in Unreal Engine 5
+using C++. This system is being built for an academic paper titled:
+
+  "Adaptive Behavioral Zone Management for Combat AI in Action Role-Playing Games"
+
+The system demonstrates how enemy positioning zones can dynamically reshape
+in real time based on a Player Behavior Score (PBS) derived from live combat
+telemetry. This is an extension of the IBAI algorithm (Mi & Gao, 2022).
+
+Read this entire prompt before writing any code. Every section is required.
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 1 — PROJECT CONTEXT AND ARCHITECTURE OVERVIEW
+───────────────────────────────────────────────────────────────────────────────
+
+The system has 6 major components that must all be implemented:
+
+  1. ZONE DEFINITION SYSTEM
+     Four concentric rings centered on the player that resize every tick.
+     Radii are driven by the Player Behavior Score.
+
+  2. ZONE VISUALIZATION SYSTEM
+     Runtime debug rendering of all four zones as colored ring overlays
+     visible during play. Each zone has a distinct color and label.
+     Uses UE5 procedural mesh or debug draw — must be toggleable.
+
+  3. PLAYER BEHAVIOR SCORER
+     Computes a scalar PBS value in [-1, +1] every 0.1 seconds from
+     three telemetry signals: Attack Rate, Engagement Distance, Dodge Rate.
+     Uses exponential moving average smoothing.
+
+  4. ENEMY AI SYSTEM
+     Multiple enemies with a full state machine. Each enemy independently
+     decides which state to be in based on its position relative to the
+     player zones and the current PBS.
+
+  5. ENEMY STATE TEXT COMPONENT
+     Every enemy has a 3D Billboard text component above their head
+     displaying their current state name in real time. The text always
+     faces the camera (world-space billboard). It updates every tick.
+
+  6. GOOGLE ANTIGRAVITY INTEGRATION
+     The Google Antigravity plugin is available and active. Use it for
+     enemy movement — enemies use antigravity locomotion rather than
+     standard UE5 CharacterMovementComponent walking. Enemies float,
+     strafe, and reposition using antigravity forces. This affects how
+     pursuit, flanking, and evasion states move the enemy.
+
+Engine version: Unreal Engine 5 (5.3 or later)
+Language: C++ (no Blueprint-only implementations — all logic in C++)
+Plugin: Google Antigravity (assume it is installed and enabled in .uproject)
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 2 — ZONE DEFINITION SYSTEM (ABZZoneManager)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: UABZZoneManager (UActorComponent)
+
+This component attaches to the PlayerCharacter. It owns and manages all
+four zone radii. It must be updated every tick.
+
+ZONE DEFINITIONS:
+  - Zone 0: MeleeZone     — innermost ring. Enemies here use melee attacks.
+  - Zone 1: RangedZone    — second ring. Enemies here use ranged attacks.
+  - Zone 2: BufferZone    — third ring. Enemies wait here before attacking.
+  - Zone 3: PursuitZone   — outermost ring. Enemies in this ring pursue player.
+  - Beyond PursuitZone    — enemies disengage and exit combat.
+
+BASELINE RADII (designer-configurable via UPROPERTY EditAnywhere):
+  float BaselineMeleeRadius   = 200.0f;   // UE5 units (cm)
+  float BaselineRangedRadius  = 450.0f;
+  float BaselineBufferRadius  = 750.0f;
+  float BaselinePursuitRadius = 1200.0f;
+
+DYNAMIC RADIUS FORMULA (apply every tick):
+  MeleeRadius(t)   = BaselineMelee   * (1.0f - Ka * PBS_smooth)
+  RangedRadius(t)  = BaselineRanged  * (1.0f - Kb * PBS_smooth)
+  BufferRadius(t)  = BaselineBuffer  * (1.0f + Kc * FMath::Abs(PBS_smooth))
+  PursuitRadius(t) = BaselinePursuit * (1.0f + Kd * DR_smooth)
+
+  Where:
+    Ka = 0.25f, Kb = 0.20f, Kc = 0.30f, Kd = 0.35f  (UPROPERTY EditAnywhere)
+    PBS_smooth = smoothed Player Behavior Score (from UABZPlayerBehaviorScorer)
+    DR_smooth  = smoothed Dodge Rate signal
+
+STABILITY CLAMP — always enforce after calculation:
+  MeleeRadius   = FMath::Clamp(MeleeRadius,   50.0f,  BaselineMelee   * 1.5f);
+  RangedRadius  = FMath::Clamp(RangedRadius,  100.0f, BaselineRanged  * 1.5f);
+  BufferRadius  = FMath::Clamp(BufferRadius,  200.0f, BaselineBuffer  * 1.5f);
+  PursuitRadius = FMath::Clamp(PursuitRadius, 400.0f, BaselinePursuit * 1.5f);
+
+PUBLIC API that other components call:
+  float GetMeleeRadius()   const;
+  float GetRangedRadius()  const;
+  float GetBufferRadius()  const;
+  float GetPursuitRadius() const;
+  FVector GetPlayerLocation() const;
+
+  EABZone GetZoneForLocation(FVector WorldLocation) const;
+  // Returns which zone a world position falls into.
+  // EABZone: Melee, Ranged, Buffer, Pursuit, Outer
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 3 — ZONE VISUALIZATION SYSTEM (UABZZoneVisualizer)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: UABZZoneVisualizer (UActorComponent)
+Attaches to the same PlayerCharacter as UABZZoneManager.
+
+PURPOSE: Draw all four zones visually at runtime so developers and players
+can see the zones. Must update every tick to follow the player position and
+reflect current dynamic radii.
+
+IMPLEMENTATION — use ULineBatchComponent or DrawDebugCircle:
+  Draw each zone as a horizontal circle (ring) at player location + Z offset
+  of -90 units (ground level). Use 64 segments for smoothness.
+
+ZONE COLORS:
+  Zone 0 MeleeZone:   FColor::Red       with opacity 180
+  Zone 1 RangedZone:  FColor::Orange    with opacity 180
+  Zone 2 BufferZone:  FColor::Yellow    with opacity 180
+  Zone 3 PursuitZone: FColor::Cyan      with opacity 180
+
+ALSO draw:
+  - A filled translucent disc on the ground for the MeleeZone (red, 30% opacity)
+    using UProceduralMeshComponent updated every tick.
+  - Zone name labels using DrawDebugString at the edge of each ring:
+      "MELEE"   at (PlayerPos + FVector(MeleeRadius,   0, 50))
+      "RANGED"  at (PlayerPos + FVector(RangedRadius,  0, 50))
+      "BUFFER"  at (PlayerPos + FVector(BufferRadius,  0, 50))
+      "PURSUIT" at (PlayerPos + FVector(PursuitRadius, 0, 50))
+
+TOGGLE: Expose a UPROPERTY bool bShowZones = true (EditAnywhere, BlueprintReadWrite)
+  When false, all visualization is hidden. Bind a keyboard shortcut (V key)
+  to toggle bShowZones at runtime via input binding in the PlayerCharacter.
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 4 — PLAYER BEHAVIOR SCORER (UABZPlayerBehaviorScorer)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: UABZPlayerBehaviorScorer (UActorComponent)
+Attaches to PlayerCharacter.
+
+TELEMETRY SIGNALS — compute from a sliding window of W = 10.0f seconds:
+
+  Signal 1 — Attack Rate (AR):
+    Count player attack inputs (left mouse button / attack action) in window.
+    Normalize: AR = AttackCountInWindow / (W * MaxAttacksPerSecond)
+    MaxAttacksPerSecond = 3.0f (configurable UPROPERTY)
+    Clamp AR to [0, 1].
+
+  Signal 2 — Engagement Distance (ED):
+    Find the 3 nearest enemies. Compute mean distance to them.
+    Normalize: ED = MeanDistance / BaselineMeleeRadius
+    Clamp ED to [0, 1].
+
+  Signal 3 — Dodge Rate (DR):
+    Count successful dodge inputs (Space / dodge action) in window.
+    Normalize: DR = DodgeCountInWindow / (W * MaxDodgesPerSecond)
+    MaxDodgesPerSecond = 0.5f (configurable UPROPERTY)
+    Clamp DR to [0, 1].
+
+PBS FORMULA (computed every 0.1 seconds via FTimerHandle):
+  float RawPBS = (W1 * AR) - (W2 * ED) + (W3 * DR);
+  // W1=0.50, W2=0.30, W3=0.20 — UPROPERTY EditAnywhere
+
+SMOOTHING (exponential moving average, applied every 0.1s):
+  float Alpha = 0.15f;  // UPROPERTY EditAnywhere
+  SmoothedPBS = Alpha * RawPBS + (1.0f - Alpha) * SmoothedPBS;
+  SmoothedDR  = Alpha * DR     + (1.0f - Alpha) * SmoothedDR;
+
+ARCHETYPE CLASSIFICATION (computed from SmoothedPBS each update):
+  enum class EPlayerArchetype : uint8
+  {
+    Aggressive  UMETA(DisplayName = "Aggressive"),   // PBS > 0.3
+    Balanced    UMETA(DisplayName = "Balanced"),     // -0.3 <= PBS <= 0.3
+    Defensive   UMETA(DisplayName = "Defensive"),    // PBS < -0.3
+    Evasive     UMETA(DisplayName = "Evasive")       // DR > 0.7 (overrides)
+  };
+
+PUBLIC API:
+  float GetSmoothedPBS()     const;
+  float GetSmoothedDR()      const;
+  float GetRawAR()           const;
+  float GetRawED()           const;
+  float GetRawDR()           const;
+  EPlayerArchetype GetCurrentArchetype() const;
+
+SLIDING WINDOW IMPLEMENTATION:
+  Use TCircularBuffer<float> or TArray with a head pointer.
+  Store timestamped samples: TArray<TPair<float,float>> AttackSamples
+  (Time, Value). On each update, remove samples older than W seconds.
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 5 — ENEMY STATE MACHINE (AABZEnemyCharacter)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: AABZEnemyCharacter (ACharacter)
+
+Uses Google Antigravity plugin for movement. Do NOT use
+UCharacterMovementComponent for locomotion — use the Antigravity component
+for all movement forces. The enemy floats above the ground and strafes
+smoothly in 3D space.
+
+─── 5A. ENEMY STATES ───────────────────────────────────────────────────────
+
+Define this enum (must match exactly — these strings appear on the HUD text):
+
+  UENUM(BlueprintType)
+  enum class EEnemyState : uint8
+  {
+    Idle        UMETA(DisplayName = "IDLE"),
+    Pursuing    UMETA(DisplayName = "PURSUING"),
+    Flanking    UMETA(DisplayName = "FLANKING"),
+    Attacking   UMETA(DisplayName = "ATTACKING"),
+    Evading     UMETA(DisplayName = "EVADING"),
+    Defending   UMETA(DisplayName = "DEFENDING"),
+    Retreating  UMETA(DisplayName = "RETREATING"),
+    Circling    UMETA(DisplayName = "CIRCLING"),
+    Waiting     UMETA(DisplayName = "WAITING"),
+    Dead        UMETA(DisplayName = "DEAD")
+  };
+
+─── 5B. STATE TRANSITION RULES ─────────────────────────────────────────────
+
+State is evaluated every 0.2 seconds via FTimerHandle. Rules in priority order:
+
+  IF health <= 0:
+    → Dead  (terminal, no further transitions)
+
+  IF zone == Outer:
+    → Idle
+
+  IF zone == Pursuit AND health > 0:
+    → Pursuing
+
+  IF zone == Buffer:
+    IF PBS_smooth > 0.3 (aggressive player):
+      → Retreating   (back away from incoming aggression)
+    ELSE IF PBS_smooth < -0.3 (defensive player):
+      → Circling     (orbit the buffer zone, probe for openings)
+    ELSE:
+      → Waiting      (hold position, wait for slot to open)
+
+  IF zone == Ranged:
+    IF this enemy type == Ranged:
+      → Attacking
+    ELSE (melee enemy in ranged zone):
+      → Pursuing     (continue closing distance)
+
+  IF zone == Melee:
+    IF PBS_smooth > 0.3 (aggressive player):
+      → Flanking     (move to player's side/rear before attacking)
+    ELSE IF health < MaxHealth * 0.3:
+      → Evading      (low health — dodge away)
+    ELSE IF AttackCooldown <= 0:
+      → Attacking
+    ELSE:
+      → Defending    (block/guard while waiting for cooldown)
+
+  FLANKING sub-rule:
+    If currently Flanking AND has reached flank position (within 30 units):
+      → Attacking
+
+  CIRCLING sub-rule:
+    If currently Circling AND CircleTimer > 3.0f seconds:
+      → Pursuing  (stop circling, commit to approach)
+
+─── 5C. MOVEMENT PER STATE (using Antigravity) ─────────────────────────────
+
+Each state drives different Antigravity forces:
+
+  Idle:
+    Zero antigravity force. Enemy hovers in place with gentle bobbing
+    (sin wave on Z axis, amplitude 10 units, period 2 seconds).
+
+  Pursuing:
+    Antigravity thrust toward player position.
+    Force magnitude: 600.0f units/s². Straight-line approach.
+
+  Flanking:
+    Compute flank target: PlayerLocation + (RightVector * 200) or LeftVector.
+    Alternate left/right every flank attempt.
+    Antigravity thrust toward flank target. Force: 500.0f.
+
+  Attacking:
+    No movement force (hold position). Trigger attack animation/damage.
+    Reset AttackCooldown = 2.0f seconds after each attack.
+
+  Evading:
+    Antigravity thrust AWAY from player. Force: 800.0f.
+    Also add perpendicular strafe component (right vector * 400.0f).
+
+  Defending:
+    Move slowly backward (away from player). Force: 200.0f.
+    Face player. No attack.
+
+  Retreating:
+    Antigravity thrust directly away from player toward buffer zone.
+    Force: 700.0f.
+
+  Circling:
+    Compute orbit position: PlayerLocation + (FRotator(0, CircleAngle, 0)
+    .RotateVector(FVector(BufferRadius * 0.8f, 0, 0))).
+    CircleAngle += 45.0f * DeltaTime.  (orbit at 45 degrees/second)
+    Antigravity thrust toward orbit position. Force: 400.0f.
+
+  Waiting:
+    Zero force. Face player. Bobbing animation same as Idle.
+
+  Dead:
+    Disable antigravity. Enable ragdoll (simulate physics on mesh).
+    Destroy actor after 5.0f seconds.
+
+─── 5D. ENEMY PROPERTIES ───────────────────────────────────────────────────
+
+  UPROPERTY EditAnywhere:
+    float MaxHealth = 100.0f;
+    float CurrentHealth;
+    float AttackDamage = 10.0f;
+    float AttackRange = 150.0f;   // Distance at which attack hits
+    float AttackCooldown = 0.0f;  // Current cooldown timer
+    float AttackCooldownDuration = 2.0f;
+    bool  bIsMeleeEnemy = true;   // false = ranged enemy
+    float MoveSpeed = 600.0f;
+
+  Runtime state:
+    EEnemyState CurrentState = EEnemyState::Idle;
+    EEnemyState PreviousState;
+    float StateTimer = 0.0f;       // Time spent in current state
+    float CircleAngle = 0.0f;
+    bool  bFlankLeft = true;       // Alternate flank side
+
+─── 5E. TAKING DAMAGE ──────────────────────────────────────────────────────
+
+  Override TakeDamage():
+    CurrentHealth -= DamageAmount;
+    IF CurrentHealth <= 0: CurrentState = EEnemyState::Dead;
+    ELSE IF CurrentState != Evading:
+      IF CurrentHealth < MaxHealth * 0.3: CurrentState = EEnemyState::Evading;
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 6 — ENEMY STATE TEXT COMPONENT (UABZEnemyStateDisplay)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: UABZEnemyStateDisplay (UWidgetComponent)
+Add it to AABZEnemyCharacter in the constructor.
+
+PURPOSE: Display the enemy's current state name as a 3D text label floating
+above the enemy's head, always facing the camera (billboard behavior).
+
+SETUP in AABZEnemyCharacter constructor:
+  StateDisplayComponent = CreateDefaultSubobject<UWidgetComponent>(TEXT("StateDisplay"));
+  StateDisplayComponent->SetupAttachment(GetMesh(), NAME_None);
+  StateDisplayComponent->SetRelativeLocation(FVector(0, 0, 120));  // above head
+  StateDisplayComponent->SetWidgetSpace(EWidgetSpace::Screen);
+  // EWidgetSpace::Screen = always faces camera automatically in UE5
+  StateDisplayComponent->SetDrawSize(FVector2D(200, 50));
+
+CREATE a UUserWidget subclass: UABZStateWidget
+  Contains:
+    - UTextBlock* StateText     — center-aligned, font size 18, bold
+    - UTextBlock* HealthText    — smaller text below state, shows "HP: XX"
+    - Background: semi-transparent dark panel (opacity 0.6)
+
+UPDATE LOGIC — called in AABZEnemyCharacter::Tick():
+  FString StateString = UEnum::GetDisplayValueAsText(CurrentState).ToString();
+  StateWidget->StateText->SetText(FText::FromString(StateString));
+  StateWidget->HealthText->SetText(
+    FText::FromString(FString::Printf(TEXT("HP: %.0f"), CurrentHealth)));
+
+TEXT COLOR PER STATE:
+  Idle        → White
+  Pursuing    → FLinearColor::Yellow
+  Flanking    → FLinearColor(1.0f, 0.5f, 0.0f)  // Orange
+  Attacking   → FLinearColor::Red
+  Evading     → FLinearColor(0.0f, 1.0f, 1.0f)  // Cyan
+  Defending   → FLinearColor(0.4f, 0.4f, 1.0f)  // Blue
+  Retreating  → FLinearColor(0.8f, 0.0f, 0.8f)  // Purple
+  Circling    → FLinearColor(0.0f, 1.0f, 0.5f)  // Green
+  Waiting     → FLinearColor(0.7f, 0.7f, 0.7f)  // Gray
+  Dead        → FLinearColor(0.3f, 0.3f, 0.3f)  // Dark gray
+
+ALSO add a pulsing scale animation when state changes:
+  On state change: play a quick scale-up (1.0 → 1.4 → 1.0) over 0.3 seconds
+  using FTimerHandle and lerp on the widget's render transform scale.
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 7 — GOOGLE ANTIGRAVITY INTEGRATION DETAILS
+───────────────────────────────────────────────────────────────────────────────
+
+The Google Antigravity plugin is installed. Assume these are available:
+  UAntigravityMovementComponent   — the movement component
+  It exposes:
+    AddGravityForce(FVector Force)
+    SetGravityDirection(FVector Direction)
+    SetFloatHeight(float Height)
+    SetDamping(float LinearDamping, float AngularDamping)
+
+In AABZEnemyCharacter constructor:
+  AntigravityMovement = CreateDefaultSubobject<UAntigravityMovementComponent>(
+    TEXT("AntigravityMovement"));
+  AntigravityMovement->SetFloatHeight(80.0f);      // Hover 80cm above ground
+  AntigravityMovement->SetDamping(2.5f, 3.0f);     // Smooth deceleration
+
+In Tick():
+  Call AntigravityMovement->AddGravityForce(ComputeForceForCurrentState());
+  where ComputeForceForCurrentState() returns the force vector based on
+  Section 5C movement rules above.
+
+ROTATION: Always rotate enemy to face player (smooth rotation):
+  FRotator TargetRot = UKismetMathLibrary::FindLookAtRotation(
+    GetActorLocation(), PlayerLocation);
+  TargetRot.Pitch = 0; TargetRot.Roll = 0;
+  SetActorRotation(FMath::RInterpTo(GetActorRotation(), TargetRot,
+    DeltaTime, 5.0f));
+
+IF Google Antigravity API differs from above, adapt the force application
+to whatever method the plugin exposes — the INTENT is:
+  - Enemy floats at fixed height above ground
+  - State-based forces push enemy in the correct direction
+  - Damping prevents overshooting
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 8 — STAGE MANAGER (AABZStageManager)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: AABZStageManager (AActor, placed once in the level)
+
+PURPOSE: Arbitrate which enemies get the attack right, matching IBAI's
+stage manager logic but using ABZ's dynamic radii.
+
+PROPERTIES:
+  TArray<AABZEnemyCharacter*> RegisteredEnemies;
+  int32 MaxSimultaneousAttackers = 4;  // MGC equivalent
+  int32 CurrentAttackerCount = 0;
+
+FUNCTIONS:
+  void RegisterEnemy(AABZEnemyCharacter* Enemy);
+  bool RequestAttackRight(AABZEnemyCharacter* Enemy);
+    // Returns true if current attacker count < max AND enemy is in MeleeZone
+    // Increments CurrentAttackerCount. Enemy stores bHasAttackRight = true.
+  void ReleaseAttackRight(AABZEnemyCharacter* Enemy);
+    // Called when enemy dies, retreats, or leaves MeleeZone.
+    // Decrements CurrentAttackerCount.
+  void UpdateMaxAttackers(int32 NewMax);
+    // Called by DDA system when PBS changes dramatically.
+
+DDA LOGIC (call every 5 seconds):
+  IF player died recently: MaxSimultaneousAttackers = FMath::Max(1, Max - 1)
+  IF player has not taken damage for 15 seconds: Max = FMath::Min(6, Max + 1)
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 9 — TELEMETRY LOGGER (UABZTelemetryLogger)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: UABZTelemetryLogger (UActorComponent)
+Attaches to PlayerCharacter.
+
+PURPOSE: Log all telemetry data to a CSV file for post-study analysis
+(required for the academic paper evaluation).
+
+LOG EVERY SECOND:
+  Timestamp, PBS_smooth, DR_smooth, AR, ED, DR,
+  PlayerArchetype, PlayerHP, EnemyCount,
+  AttackerCount, MeleeRadius, RangedRadius, BufferRadius, PursuitRadius,
+  EnemyStates (comma-separated list of all current enemy states)
+
+FILE PATH:
+  FString FilePath = FPaths::ProjectSavedDir() + TEXT("ABZ_Telemetry/");
+  FileName = FString::Printf(TEXT("session_%s.csv"),
+    *FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
+
+IMPLEMENTATION:
+  Use FFileHelper::SaveStringToFile with append mode.
+  Write CSV header on session start.
+  Use FTimerHandle for 1-second periodic logging.
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 10 — PLAYER CHARACTER (AABZPlayerCharacter)
+───────────────────────────────────────────────────────────────────────────────
+
+Create a class: AABZPlayerCharacter (ACharacter)
+Standard UE5 third-person character with the following additions:
+
+COMPONENTS to add in constructor:
+  UABZZoneManager*           ZoneManager
+  UABZZoneVisualizer*        ZoneVisualizer
+  UABZPlayerBehaviorScorer*  BehaviorScorer
+  UABZTelemetryLogger*       TelemetryLogger
+
+INPUT BINDINGS (UE5 Enhanced Input):
+  IA_Attack  → Left Mouse / Gamepad RightTrigger
+    - On triggered: call BehaviorScorer->RecordAttackInput()
+    - Perform melee sweep (SphereTrace, radius 120cm, damage enemies in range)
+
+  IA_Dodge   → Space / Gamepad FaceButton Bottom
+    - On triggered: call BehaviorScorer->RecordDodgeInput()
+    - Apply launch velocity: GetActorForwardVector() * 800 + FVector(0,0,200)
+    - 0.8 second dodge cooldown
+
+  IA_ToggleZones → V key
+    - Toggle ZoneVisualizer->bShowZones
+
+  Standard WASD / thumbstick movement.
+
+HEALTH:
+  float MaxHealth = 100.0f;
+  float CurrentHealth = 100.0f;
+  UFUNCTION: void TakeDamage(float Amount);
+  On death: broadcast OnPlayerDied delegate (StageManager listens to this).
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 11 — FILE STRUCTURE TO CREATE
+───────────────────────────────────────────────────────────────────────────────
+
+Create the following files (all in Source/[ProjectName]/Public and Private):
+
+  Public headers:
+    ABZZoneManager.h
+    ABZZoneVisualizer.h
+    ABZPlayerBehaviorScorer.h
+    ABZEnemyCharacter.h
+    ABZEnemyStateDisplay.h       (widget component)
+    ABZStateWidget.h             (UUserWidget)
+    ABZStageManager.h
+    ABZTelemetryLogger.h
+    ABZPlayerCharacter.h
+    ABZTypes.h                   (all enums: EABZone, EEnemyState, EPlayerArchetype)
+
+  Private implementations:
+    ABZZoneManager.cpp
+    ABZZoneVisualizer.cpp
+    ABZPlayerBehaviorScorer.cpp
+    ABZEnemyCharacter.cpp
+    ABZEnemyStateDisplay.cpp
+    ABZStageManager.cpp
+    ABZTelemetryLogger.cpp
+    ABZPlayerCharacter.cpp
+
+  Also create:
+    ABZStateWidget.h/.cpp        (the UMG widget class with StateText + HealthText)
+    WBP_EnemyState.uasset        — describe the Blueprint widget layout needed
+                                   (cannot be created in C++, describe the setup)
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 12 — BUILD.CS DEPENDENCIES
+───────────────────────────────────────────────────────────────────────────────
+
+In [ProjectName].Build.cs, ensure these modules are included:
+
+  PublicDependencyModuleNames.AddRange(new string[] {
+    "Core", "CoreUObject", "Engine", "InputCore",
+    "EnhancedInput",
+    "UMG",                    // For UWidgetComponent and UUserWidget
+    "Slate", "SlateCore",     // For widget styling
+    "ProceduralMeshComponent", // For zone disc visualization
+    "GoogleAntigravity"        // The antigravity plugin module name
+    // (verify actual module name from the plugin's .uplugin file)
+  });
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 13 — IMPLEMENTATION ORDER (follow this sequence)
+───────────────────────────────────────────────────────────────────────────────
+
+Implement in this order to avoid dependency issues:
+
+  Step 1:  ABZTypes.h                — all enums and shared structs first
+  Step 2:  ABZZoneManager            — zone radii, no dependencies
+  Step 3:  ABZPlayerBehaviorScorer   — depends on ZoneManager for ED signal
+  Step 4:  ABZZoneVisualizer         — depends on ZoneManager for radii
+  Step 5:  ABZStateWidget            — pure UMG widget, no ABZ dependencies
+  Step 6:  ABZEnemyStateDisplay      — depends on ABZStateWidget
+  Step 7:  ABZStageManager           — depends on ZoneManager
+  Step 8:  ABZEnemyCharacter         — depends on all above
+  Step 9:  ABZTelemetryLogger        — depends on BehaviorScorer + ZoneManager
+  Step 10: ABZPlayerCharacter        — assembles all components
+  Step 11: ABZPlayerBehaviorScorer   — complete with all signal sources wired
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 14 — CODING STANDARDS AND NOTES
+───────────────────────────────────────────────────────────────────────────────
+
+  - Use UE5 naming conventions: U prefix for UObjects, A prefix for Actors,
+    F prefix for structs, E prefix for enums.
+  - All UPROPERTY fields that designers need to tune: EditAnywhere, Category="ABZ"
+  - All public functions accessible from Blueprint: BlueprintCallable
+  - Use UE5 logging: UE_LOG(LogABZ, Display, TEXT("...")) — define DECLARE_LOG_CATEGORY_EXTERN(LogABZ, Log, All) in ABZTypes.h
+  - No raw pointers for component references — use TObjectPtr<> in UE5.
+  - Use GetWorld()->GetTimerManager() for all periodic timers.
+  - Use DrawDebugHelpers.h for all debug visualization (include it).
+  - Always check IsValid() before accessing PlayerCharacter or enemy references.
+  - Enemy array in StageManager: use TWeakObjectPtr<AABZEnemyCharacter> to
+    avoid preventing garbage collection.
+  - Antigravity forces: apply in Tick() only if the component is valid and
+    the enemy is not in Dead state.
+
+───────────────────────────────────────────────────────────────────────────────
+SECTION 15 — WHAT TO PRODUCE
+───────────────────────────────────────────────────────────────────────────────
+
+Produce the following, in order:
+
+  1. ABZTypes.h          — all enums, log category declaration
+  2. ABZZoneManager.h    — full class declaration
+  3. ABZZoneManager.cpp  — full implementation
+  4. ABZPlayerBehaviorScorer.h + .cpp — full implementation
+  5. ABZZoneVisualizer.h + .cpp       — full implementation
+  6. ABZStateWidget.h + .cpp          — UMG widget C++ class
+  7. ABZEnemyCharacter.h + .cpp       — full enemy with state machine +
+                                        antigravity + state display
+  8. ABZStageManager.h + .cpp         — arbitration logic
+  9. ABZTelemetryLogger.h + .cpp      — CSV logging
+  10. ABZPlayerCharacter.h + .cpp     — player with all components wired
+  11. [ProjectName].Build.cs          — updated dependencies
+  12. Setup instructions              — step-by-step UE5 editor setup
+      (create WBP_EnemyState widget, assign to component, set up
+       Enhanced Input actions, place StageManager in level)
+
+Write complete, compilable C++ code for every file. Do not use pseudocode
+or placeholder comments like "// implement this later". Every function
+must be fully implemented.
+
+═══════════════════════════════════════════════════════════════════════════════
+END OF PROMPT
+═══════════════════════════════════════════════════════════════════════════════

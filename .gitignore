@@ -1,0 +1,17 @@
+# Python virtual environments
+venv/
+**/venv/
+Backend/venv/
+
+# Python cache
+Backend/__pycache__/
+__pycache__/
+*.pyc
+
+# Frontend generated files
+Frontend/node_modules/
+Frontend/dist/
+Frontend/build/
+Frontend/.bolt/
+Frontend/.env
+Frontend/.env.local

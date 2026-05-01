@@ -1,0 +1,9 @@
+1)create a package arthimatic with four classes add,sub,mult,div 
+each class should perform respective operation
+
+create a main class that calls all four classes
+
+2) create a package geometry with classes rectange,circle which performs the methods area and perimeter develop a main class to call both the methods
+
+
+3) create a package college with a student containing a protecte dmethod display student details create another class and try to access using inheritance
